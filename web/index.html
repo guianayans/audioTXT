@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-<link rel="stylesheet" href="/static/app.css?v=20" />
+<link rel="stylesheet" href="/static/app.css?v=21" />
 </head>
 <body>
 <div class="app">
@@ -98,11 +98,11 @@
                 <div class="url-or"><span>ou cole um link</span></div>
                 <div class="url-row">
                   <span class="url-ico">🔗</span>
-                  <input id="urlInput" type="url" inputmode="url" autocomplete="off"
-                         placeholder="Cole um link do YouTube ou de um vídeo…" />
+                  <input id="urlInput" type="text" inputmode="url" autocomplete="off" spellcheck="false"
+                         placeholder="Cole um ou mais links (vídeos ou playlists), separados por espaço ou vírgula…" />
                   <button class="btn-primary" id="urlBtn">Transcrever link ▸</button>
                 </div>
-                <p class="muted tiny url-hint">O servidor baixa o áudio direto — funciona com YouTube e centenas de outros sites. Links de <strong>playlist</strong> transcrevem todos os vídeos.</p>
+                <p class="muted tiny url-hint">O servidor baixa o áudio direto — funciona com YouTube e centenas de outros sites. Links de <strong>playlist</strong> transcrevem todos os vídeos; vários links colados juntos viram uma playlist só.</p>
               </div>
               <div class="opts" id="transcribeOpts">
                 <label class="mini">Idioma
@@ -139,6 +139,8 @@
                 </div>
                 <button class="icon-btn" id="plPickClose" title="Fechar">✕</button>
               </div>
+              <input class="pl-name hidden" id="plPickName" maxlength="160" placeholder="Nome da playlist" title="Nome da playlist que vai aparecer na Biblioteca" />
+              <div class="pl-pick-errors" id="plPickErrors"></div>
               <div class="pl-pick-tools">
                 <label class="mini check"><input type="checkbox" id="plPickAll" checked /> <span>Selecionar todos</span></label>
                 <span class="muted tiny" id="plPickSel"></span>
@@ -320,6 +322,6 @@
 <div class="toast" id="toast"></div>
 
 <script src="/static/vendor/chart.min.js"></script>
-<script src="/static/app.js?v=20"></script>
+<script src="/static/app.js?v=21"></script>
 </body>
 </html>

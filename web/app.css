@@ -471,3 +471,16 @@ canvas { display: block; width: 100%; }
   .pl-pick-row > .muted { display: none; }
   .pl-current .muted { max-width: 40%; }
 }
+.pl-name { width: 100%; margin-top: 14px; background: var(--card2); border: 1px solid var(--brd); color: var(--txt);
+  border-radius: 10px; padding: 9px 12px; font: inherit; font-weight: 600; outline: none; }
+.pl-name:focus { border-color: var(--accent); }
+.pl-pick-errors p { margin: 8px 0 0; color: var(--warn); }
+.pl-group-head, .pl-group-sep { display: grid; grid-template-columns: 18px 22px 1fr auto; align-items: center; gap: 10px;
+  padding: 9px 12px; background: rgba(34,211,238,.06); border-bottom: 1px solid var(--brd); font-size: 13px; font-weight: 600; }
+.pl-group-head { cursor: pointer; position: sticky; top: 0; z-index: 1; background: var(--elev); }
+.pl-group-head input { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; cursor: pointer; }
+.pl-group-sep { grid-template-columns: 22px 1fr auto; }
+.pl-folder-body .pl-group-sep { border: none; border-radius: 9px; margin-top: 4px; }
+.pl-group-ico { color: var(--accent2); text-align: center; }
+.pl-group-name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pl-pick-row.in-group { padding-left: 24px; }

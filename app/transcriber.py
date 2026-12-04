@@ -72,7 +72,7 @@ def probe_playlist(url: str, limit: int = 500) -> dict:
         raise RuntimeError(f"yt-dlp indisponível no servidor ({exc}).")
     if out.returncode != 0:
         tail = (out.stderr or "").strip().splitlines()
-        raise RuntimeError("Não consegui ler essa playlist (privada, inexistente ou "
+        raise RuntimeError("Não consegui ler esse link (vídeo/playlist privado, inexistente ou "
                            f"link não suportado). {(tail[-1] if tail else '')[-200:]}")
     try:
         data = json.loads(out.stdout)

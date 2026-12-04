@@ -384,13 +384,27 @@ function startTranscription(){
 $("urlBtn").addEventListener("click", ()=>startUrlTranscription());
 $("urlInput").addEventListener("keydown",(e)=>{ if(e.key==="Enter"){ e.preventDefault(); startUrlTranscription(); } });
 const isPlaylistUrl=(u)=>/[?&]list=|\/playlist\b|\/sets\//i.test(u);
+// vários links: separados por espaço, vírgula, quebra de linha (ou grudados)
+const splitUrls=(v)=>[...new Set(String(v||"").split(/[\s,;]+|(?<=\S)(?=https?:\/\/)/).map((u)=>u.trim()).filter(Boolean))];
+// colar várias linhas num <input> some com as quebras: troca por espaço
+$("urlInput").addEventListener("paste",(e)=>{
+  const txt=(e.clipboardData||window.clipboardData)?.getData("text"); if(!txt || !/[\r\n]/.test(txt)) return;
+  e.preventDefault(); const el=e.target, a=el.selectionStart??el.value.length, b=el.selectionEnd??a;
+  const ins=txt.replace(/[\r\n]+/g," ").trim();
+  el.value=(el.value.slice(0,a)+(a&&!/\s$/.test(el.value.slice(0,a))?" ":"")+ins+" "+el.value.slice(b)).trim()+" ";
+  updateUrlBtn(); });
+function updateUrlBtn(){ const n=splitUrls($("urlInput").value).length;
+  $("urlBtn").textContent = n>1 ? `Transcrever ${n} links ▸` : "Transcrever link ▸"; }
+$("urlInput").addEventListener("input", updateUrlBtn);
 async function startUrlTranscription(forceSingle){
-  const url=$("urlInput").value.trim();
-  if(!url){ toast("Cole um link"); return; }
-  if(!/^https?:\/\//i.test(url)){ toast("Link inválido (use http/https)"); return; }
+  const urls=splitUrls($("urlInput").value);
+  if(!urls.length){ toast("Cole um link"); return; }
+  const bad=urls.find((u)=>!/^https?:\/\//i.test(u));
+  if(bad){ toast("Link inválido (use http/https): "+bad.slice(0,40)); return; }
   const model=selectedModel; const m=MODELS.find((x)=>x.id===model);
   if(m && !m.downloaded){ toast(`Baixe o modelo "${m.label}" primeiro (aba Modelos)`); switchView("models"); return; }
-  if(forceSingle!==true && isPlaylistUrl(url)){ openPlaylistPicker(url); return; }
+  if(forceSingle!==true && (urls.length>1 || isPlaylistUrl(urls[0]))){ openPlaylistPicker(urls); return; }
+  const url=urls[0];
   $("plPick").classList.add("hidden");
   const lang=$("language").value, task=$("task").value;
   currentFile=null; currentSegments=[];
@@ -414,60 +428,89 @@ async function startUrlTranscription(forceSingle){
   }catch(err){ $("urlBtn").disabled=false; fail(err && err.message ? err.message : "Falha ao baixar o link"); }
 }
 
-// ---------- playlist: escolher os vídeos ----------
+// ---------- playlist: escolher os vídeos (um ou vários links) ----------
 let plProbe=null;
-async function openPlaylistPicker(url){
+async function openPlaylistPicker(urls){
   const box=$("plPick"); box.classList.remove("hidden");
-  $("plPickTitle").textContent="Lendo a playlist…";
-  $("plPickMeta").textContent=url.replace(/^https?:\/\//,"").slice(0,70);
-  $("plPickList").innerHTML='<div class="pl-loading"><div class="progress-track"><div class="progress-bar indeterminate"></div></div><span class="muted tiny">Buscando a lista de vídeos no servidor…</span></div>';
+  const many=urls.length>1;
+  $("plPickTitle").textContent=many?`Lendo ${urls.length} links…`:"Lendo a playlist…";
+  $("plPickName").classList.add("hidden");
+  $("plPickMeta").textContent=many?urls.map((u)=>u.replace(/^https?:\/\/(www\.)?/,"")).join(" · ").slice(0,90):urls[0].replace(/^https?:\/\//,"").slice(0,70);
+  $("plPickErrors").innerHTML="";
+  $("plPickList").innerHTML=`<div class="pl-loading"><div class="progress-track"><div class="progress-bar indeterminate"></div></div><span class="muted tiny">Buscando a lista de vídeos no servidor…${many?" (pode levar alguns segundos por link)":""}</span></div>`;
   $("plPickGo").disabled=true; $("plPickSingle").classList.add("hidden"); $("plPickSel").textContent="";
   $("urlBtn").disabled=true;
   box.scrollIntoView({ behavior:"smooth", block:"nearest" });
   try{
-    const r=await fetch("/api/playlist/probe",{ method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify({ url }) });
-    if(!r.ok){ let d="Falha ao ler a playlist"; try{d=(await r.json()).detail||d;}catch(_){ } throw new Error(d); }
-    plProbe=await r.json(); plProbe.url=url;
+    const r=await fetch("/api/playlist/probe",{ method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify({ urls }) });
+    if(!r.ok){ let d="Falha ao ler os links"; try{d=(await r.json()).detail||d;}catch(_){ } throw new Error(d); }
+    plProbe=await r.json(); plProbe.urls=urls;
   }catch(err){
-    $("plPickTitle").textContent="Não deu para ler a playlist";
+    $("plPickTitle").textContent=many?"Não deu para ler os links":"Não deu para ler a playlist";
     $("plPickList").innerHTML=`<p class="muted tiny pl-err">${esc(err.message||"erro")}</p>`;
-    if(/[?&]v=/.test(url)) $("plPickSingle").classList.remove("hidden");
+    if(!many && /[?&]v=/.test(urls[0])) $("plPickSingle").classList.remove("hidden");
     $("urlBtn").disabled=false; return;
   }
   $("urlBtn").disabled=false;
-  const total=plProbe.entries.reduce((a,e)=>a+(e.duration||0),0);
-  $("plPickTitle").textContent=plProbe.title;
-  $("plPickMeta").textContent=`${plProbe.count} vídeos${total?" · "+fmtTime(total)+" no total":""}`;
-  $("plPickSingle").classList.toggle("hidden", !plProbe.video_id);
-  $("plPickList").innerHTML=plProbe.entries.map((e,i)=>`<label class="pl-pick-row${e.available?"":" off"}${e.id&&e.id===plProbe.video_id?" cur":""}">
-    <input type="checkbox" data-i="${i}" ${e.available?"checked":""} />
-    <span class="pl-idx">${i+1}</span><span class="pl-pick-name">${esc(e.title)}</span>
-    <span class="muted tiny">${e.available?(e.duration?fmtClock(e.duration):""):"indisponível"}</span></label>`).join("");
-  $("plPickList").querySelectorAll("input").forEach((c)=>c.addEventListener("change",updatePickSel));
+  const P=plProbe, all=P.groups.flatMap((g)=>g.entries);
+  const total=all.reduce((a,e)=>a+(e.duration||0),0);
+  $("plPickTitle").textContent=P.groups.length>1?"Juntar numa playlist":P.title;
+  $("plPickName").value=P.title; $("plPickName").classList.toggle("hidden", P.groups.length<2 && P.groups[0].kind==="playlist");
+  const nLists=P.groups.filter((g)=>g.kind==="playlist").length;
+  $("plPickMeta").textContent=`${P.count} vídeos${P.groups.length>1?` em ${P.groups.length} partes`:""}${nLists&&P.groups.length>1?` (${nLists} playlist${nLists>1?"s":""})`:""}${total?" · "+fmtTime(total)+" no total":""}`;
+  $("plPickSingle").classList.toggle("hidden", !(P.video_id && urls.length===1));
+  const warn=[];
+  (P.errors||[]).forEach((e)=>warn.push(`⚠ Não consegui ler <strong>${esc(e.url.replace(/^https?:\/\//,"").slice(0,60))}</strong> — ${esc(e.error.slice(0,140))}`));
+  if(P.duplicates) warn.push(`${P.duplicates} vídeo(s) repetido(s) entre os links foram ignorados.`);
+  $("plPickErrors").innerHTML=warn.map((w)=>`<p class="tiny">${w}</p>`).join("");
+  const showHeads=P.groups.length>1; let n=0;
+  $("plPickList").innerHTML=P.groups.map((g,gi)=>{
+    const dur=g.entries.reduce((a,e)=>a+(e.duration||0),0);
+    const head=showHeads?`<label class="pl-group-head"><input type="checkbox" class="pl-gchk" data-g="${gi}" checked />
+      <span class="pl-group-ico">${g.kind==="playlist"?"▤":"🔗"}</span><span class="pl-group-name">${gi+1}. ${esc(g.title)}</span>
+      <span class="muted tiny">${g.entries.length} vídeo${g.entries.length>1?"s":""}${dur?" · "+fmtTime(dur):""}</span></label>`:"";
+    return head+g.entries.map((e,i)=>{ n++; return `<label class="pl-pick-row${e.available?"":" off"}${e.id&&e.id===P.video_id?" cur":""}${showHeads?" in-group":""}">
+      <input type="checkbox" class="pl-vchk" data-g="${gi}" data-i="${i}" ${e.available?"checked":""} />
+      <span class="pl-idx">${n}</span><span class="pl-pick-name">${esc(e.title)}</span>
+      <span class="muted tiny">${e.available?(e.duration?fmtClock(e.duration):""):"indisponível"}</span></label>`; }).join("");
+  }).join("");
+  $("plPickList").querySelectorAll(".pl-vchk").forEach((c)=>c.addEventListener("change",updatePickSel));
+  $("plPickList").querySelectorAll(".pl-gchk").forEach((c)=>c.addEventListener("change",()=>{
+    $("plPickList").querySelectorAll(`.pl-vchk[data-g="${c.dataset.g}"]`).forEach((v)=>{ v.checked=c.checked; }); updatePickSel(); }));
   updatePickSel();
 }
-function pickedEntries(){ return [...$("plPickList").querySelectorAll("input:checked")].map((c)=>plProbe.entries[+c.dataset.i]); }
+function pickedEntries(){ return [...$("plPickList").querySelectorAll(".pl-vchk:checked")]
+  .map((c)=>({ ...plProbe.groups[+c.dataset.g].entries[+c.dataset.i], _g:+c.dataset.g })); }
 function updatePickSel(){
   if(!plProbe) return; const sel=pickedEntries(); const dur=sel.reduce((a,e)=>a+(e.duration||0),0);
   $("plPickSel").textContent=`${sel.length} selecionado(s)${dur?" · "+fmtTime(dur):""}`;
   $("plPickGo").disabled=!sel.length;
   $("plPickGo").textContent=sel.length?`Transcrever ${sel.length} vídeo${sel.length>1?"s":""} ▸`:"Transcrever ▸";
-  const all=$("plPickList").querySelectorAll("input"); $("plPickAll").checked=sel.length===all.length;
+  const all=$("plPickList").querySelectorAll(".pl-vchk"); $("plPickAll").checked=sel.length===all.length;
+  $("plPickList").querySelectorAll(".pl-gchk").forEach((g)=>{
+    const vs=[...$("plPickList").querySelectorAll(`.pl-vchk[data-g="${g.dataset.g}"]`)], on=vs.filter((v)=>v.checked).length;
+    g.checked=on===vs.length; g.indeterminate=on>0 && on<vs.length; });
 }
-$("plPickAll").addEventListener("change",(e)=>{ $("plPickList").querySelectorAll("input").forEach((c)=>{ c.checked=e.target.checked; }); updatePickSel(); });
+$("plPickAll").addEventListener("change",(e)=>{ $("plPickList").querySelectorAll(".pl-vchk,.pl-gchk").forEach((c)=>{ c.checked=e.target.checked; }); updatePickSel(); });
 $("plPickClose").addEventListener("click",()=>{ $("plPick").classList.add("hidden"); plProbe=null; });
 $("plPickSingle").addEventListener("click",()=>{ $("plPick").classList.add("hidden"); startUrlTranscription(true); });
 $("plPickGo").addEventListener("click", async ()=>{
-  const items=pickedEntries(); if(!items.length||!plProbe) return;
+  const picked=pickedEntries(); if(!picked.length||!plProbe) return;
   const model=selectedModel; const m=MODELS.find((x)=>x.id===model);
   if(m && !m.downloaded){ toast(`Baixe o modelo "${m.label}" primeiro (aba Modelos)`); switchView("models"); return; }
+  // só os grupos que ficaram com algum vídeo, renumerados
+  const used=[...new Set(picked.map((e)=>e._g))], remap=Object.fromEntries(used.map((g,i)=>[g,i]));
+  const groups=used.map((g)=>{ const G=plProbe.groups[g]; return { title:G.title, url:G.url, kind:G.kind }; });
+  const items=picked.map(({_g, ...e})=>({ ...e, group:remap[_g] }));
+  let title=($("plPickName").classList.contains("hidden")?plProbe.title:$("plPickName").value).trim()||plProbe.title;
   $("plPickGo").disabled=true;
   try{
     const r=await fetch("/api/playlist/submit",{ method:"POST", headers:{ "Content-Type":"application/json" },
-      body:JSON.stringify({ url:plProbe.url, title:plProbe.title, items, model, language:$("language").value, task:$("task").value }) });
+      body:JSON.stringify({ url:plProbe.urls.length===1?plProbe.urls[0]:"", title, groups, items, model,
+        language:$("language").value, task:$("task").value }) });
     if(!r.ok){ let d="Falha"; try{d=(await r.json()).detail||d;}catch(_){ } throw new Error(d); }
     const d=await r.json();
-    $("plPick").classList.add("hidden"); plProbe=null; $("urlInput").value="";
+    $("plPick").classList.add("hidden"); plProbe=null; $("urlInput").value=""; updateUrlBtn();
     toast(`${d.count} vídeos na fila ✓`); watchPlaylist(d.playlist_id, true); loadHistory();
   }catch(err){ $("plPickGo").disabled=false; toast("⚠ "+(err.message||"falha")); }
 });
@@ -529,7 +572,7 @@ function renderPlCard(card, pl){
       :(stopping?'<div class="pl-current muted tiny">Parando após o vídeo atual…</div>':"")}
     ${stopping&&cur?'<div class="muted tiny pl-stopping">Vai parar ao terminar este vídeo.</div>':""}
     <button class="pl-toggle muted tiny" type="button">${open?"▾ Esconder vídeos":"▸ Ver todos os vídeos"}</button>
-    <div class="pl-items">${pl.items.map((it)=>plItemRow(it)).join("")}</div>`;
+    <div class="pl-items">${plGrouped(pl, (it)=>plItemRow(it), (g,gi,its)=>plGroupHead(g,gi,its)).join("")}</div>`;
   if(open){ const l=card.querySelector(".pl-items"); l.scrollTop=listScroll; }
   if(menuOpen){ const mm=card.querySelector(".pl-dl-menu"); if(mm) mm.classList.add("open"); }
   card.querySelector(".pl-toggle").onclick=()=>{ card.classList.toggle("list-open"); renderPlCard(card, pl); };
@@ -538,6 +581,19 @@ function renderPlCard(card, pl){
     fetch(`/api/playlist/${pl.id}/cancel`,{method:"POST"}).then(()=>toast("Vai parar após o vídeo atual")); };
   const rs=card.querySelector(".pl-resume"); if(rs) rs.onclick=()=>resumePlaylist(pl.id);
   const cl=card.querySelector(".pl-close"); if(cl) cl.onclick=()=>{ card.remove(); };
+}
+// Percorre os itens inserindo um cabeçalho quando muda o grupo (playlists juntadas).
+function plGrouped(pl, row, head, items){
+  items=items||pl.items; const G=pl.groups||[]; const out=[]; let cur=-1;
+  items.forEach((it)=>{ const g=it.group;
+    if(G.length && Number.isInteger(g) && g!==cur && G[g]){ cur=g; out.push(head(G[g], g, pl.items.filter((x)=>x.group===g))); }
+    out.push(row(it)); });
+  return out;
+}
+function plGroupHead(g, gi, its){
+  const done=its.filter((x)=>x.status==="done").length;
+  return `<div class="pl-group-sep"><span class="pl-group-ico">${g.kind==="playlist"?"▤":"🔗"}</span>
+    <span class="pl-group-name">${gi+1}. ${esc(g.title)}</span><span class="muted tiny">${done}/${its.length}</span></div>`;
 }
 function plItemRow(it){
   const links = it.status==="done" && it.job_id ? `<a class="m-btn" href="/api/result/${it.job_id}.txt" download>.txt</a>
@@ -655,7 +711,7 @@ function connectStream(jobId){
     $("statSpeed").textContent=d.speed?d.speed+"×":"—";
     if(!currentSegments.length) t.innerHTML='<p class="muted">(silêncio — nada transcrito)</p>';
     buildSegmentsPlain(); setEditorTools(currentSegments.length>0);
-    $("startBtn").disabled=false; $("urlBtn").disabled=false; $("urlInput").value=""; es.close(); localStorage.removeItem(ACTIVE_KEY);
+    $("startBtn").disabled=false; $("urlBtn").disabled=false; $("urlInput").value=""; updateUrlBtn(); es.close(); localStorage.removeItem(ACTIVE_KEY);
     loadHistory(); loadModels(selectedModel); toast("Transcrição concluída ✓"); });
   es.addEventListener("error",(e)=>{ es.close();
     // sem dados = a conexão caiu (rede, proxy, servidor reiniciando) — o job
@@ -923,6 +979,7 @@ function histRow(m){
 const PL_STATUS={ running:"em andamento", done:"concluída", cancelled:"parada", interrupted:"interrompida" };
 function plMetaLine(pl){
   const c=pl.counts||{}; const bits=[`${c.done||0} de ${c.total||0} transcritos`];
+  if((pl.groups||[]).length>1) bits.unshift(`${pl.groups.length} partes`);
   if(c.error) bits.push(`${c.error} com erro`);
   if(pl.status && pl.status!=="done") bits.push(PL_STATUS[pl.status]||pl.status);
   return bits.join(" · ");
@@ -942,9 +999,11 @@ function plFolderRow(pl, kids, byJob, forceOpen){
     <div class="pl-folder-body"></div>`;
   const body=row.querySelector(".pl-folder-body");
   const fill=()=>{ body.innerHTML="";
-    kids.forEach((it)=>{ const m=it.status==="done" && byJob[it.job_id];
-      if(m){ const r=histRow(m); r.querySelector(".hist-name").textContent=`${it.index}. ${it.title}`; body.appendChild(r); }
-      else body.appendChild(plStubRow(it)); });
+    plGrouped(pl, (it)=>{ const m=it.status==="done" && byJob[it.job_id];
+      if(m){ const r=histRow(m); r.querySelector(".hist-name").textContent=`${it.index}. ${it.title}`; return r; }
+      return plStubRow(it); },
+      (g,gi,its)=>{ const h=document.createElement("div"); h.innerHTML=plGroupHead(g,gi,its); return h.firstElementChild; }, kids)
+      .forEach((el)=>body.appendChild(el));
     if(!kids.length) body.innerHTML='<p class="muted tiny">Nenhum vídeo.</p>'; };
   const open = forceOpen || openFolders.has(pl.id);
   if(open){ row.classList.add("open"); fill(); }

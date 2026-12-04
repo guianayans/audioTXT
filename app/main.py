@@ -1049,17 +1049,92 @@ def _pl_start(pl: dict):
     threading.Thread(target=_run_playlist, args=(pl["id"],), daemon=True).start()
 
 
+_URL_SPLIT_RE = re.compile(r"[\s,]+|(?<=\S)(?=https?://)")
+
+
+def _split_urls(raw) -> list[str]:
+    """Aceita lista ou texto com links separados por espaço, vírgula ou quebra de linha."""
+    parts = raw if isinstance(raw, list) else _URL_SPLIT_RE.split(str(raw or ""))
+    out, seen = [], set()
+    for u in parts:
+        u = str(u or "").strip().strip(",;")
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
 @app.post("/api/playlist/probe")
 def playlist_probe(data: dict, _: bool = Depends(require_auth)):
-    """Lê a lista de vídeos (sem baixar). Roda no threadpool do FastAPI."""
-    url = str(data.get("url") or "").strip()
-    try:
-        info = transcriber.probe_playlist(url)
-    except RuntimeError as exc:
-        raise HTTPException(400, str(exc))
-    m = re.search(r"[?&]v=([\w-]{6,})", url)
-    info["video_id"] = m.group(1) if m else None
-    return info
+    """Lê a lista de vídeos (sem baixar) de um ou vários links.
+
+    Cada playlist vira um grupo; os links de vídeo avulsos vão juntos para um
+    grupo "Vídeos". Um link com erro não derruba os outros.
+    """
+    urls = _split_urls(data.get("urls") or data.get("url"))
+    if not urls:
+        raise HTTPException(400, "Cole ao menos um link.")
+    if len(urls) > 100:
+        raise HTTPException(400, "Muitos links de uma vez (máx. 100).")
+    bad = [u for u in urls if not re.match(r"^https?://", u, re.I)]
+    if bad:
+        raise HTTPException(400, f"Link inválido: {bad[0][:80]}")
+
+    def probe(u):
+        try:
+            return u, transcriber.probe_playlist(u), None
+        except RuntimeError as exc:
+            return u, None, str(exc)
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(4, len(urls))) as ex:
+        results = list(ex.map(probe, urls))  # mantém a ordem colada
+
+    groups, errors, seen = [], [], set()
+    loose = {"title": "Vídeos avulsos", "url": "", "kind": "videos", "entries": []}
+    dupes = 0
+    for u, info, err in results:
+        if err:
+            errors.append({"url": u, "error": err})
+            continue
+        is_list = transcriber.looks_like_playlist(u) and (info["count"] > 1 or
+                                                          not re.search(r"[?&]v=", u))
+        fresh = []
+        for e in info["entries"]:
+            key = e["id"] or e["url"]
+            if key in seen:
+                dupes += 1
+                continue
+            seen.add(key)
+            fresh.append(e)
+        if is_list:
+            groups.append({"title": info["title"], "url": u, "kind": "playlist",
+                           "entries": fresh})
+        else:
+            loose["entries"].extend(fresh)
+            if not loose.get("_pos"):
+                loose["_pos"] = len(groups) + 1  # posição do 1º avulso entre os grupos
+    if loose["entries"]:
+        groups.insert(loose.pop("_pos") - 1, loose)
+    groups = [g for g in groups if g["entries"]]
+    if not groups:
+        msg = errors[0]["error"] if errors else "Nenhum vídeo encontrado."
+        raise HTTPException(400, msg)
+
+    lists = [g for g in groups if g["kind"] == "playlist"]
+    count = sum(len(g["entries"]) for g in groups)
+    if len(groups) == 1 and lists:
+        title = lists[0]["title"]
+    elif lists:
+        title = " + ".join(g["title"] for g in lists)
+        if len(title) > 120:
+            title = f"{lists[0]['title']} + {len(groups) - 1} outras"
+    else:
+        title = f"Seleção de {count} vídeos" if count > 1 else groups[0]["entries"][0]["title"]
+    single = urls[0] if len(urls) == 1 else ""
+    m = re.search(r"[?&]v=([\w-]{6,})", single)
+    return {"title": title[:160], "count": count, "groups": groups, "errors": errors,
+            "duplicates": dupes, "video_id": m.group(1) if m else None}
 
 
 @app.post("/api/playlist/submit")
@@ -1070,16 +1145,26 @@ async def playlist_submit(request: Request, _: bool = Depends(require_auth)):
         raise HTTPException(400, "Selecione ao menos um vídeo.")
     model = str(data.get("model") or "")
     model_id = model if model in transcriber.MODELS_BY_ID else transcriber.DEFAULT_MODEL
+    # grupos (playlists coladas juntas); cada item aponta para o seu
+    groups = []
+    for g in (data.get("groups") or [])[:100]:
+        if isinstance(g, dict):
+            groups.append({"title": str(g.get("title") or "Grupo").strip()[:160] or "Grupo",
+                           "url": str(g.get("url") or "")[:500],
+                           "kind": "playlist" if g.get("kind") == "playlist" else "videos"})
     items = []
-    for e in entries[:500]:
+    for e in entries[:1000]:
         if not isinstance(e, dict):
             continue
         url = str(e.get("url") or "").strip()
         if not re.match(r"^https?://", url, re.I):
             continue
         dur = e.get("duration")
+        grp = e.get("group")
+        grp = grp if isinstance(grp, int) and 0 <= grp < len(groups) else None
         items.append({
             "index": len(items) + 1, "video_id": str(e.get("id") or "")[:64],
+            "group": grp,
             "title": str(e.get("title") or "vídeo").strip()[:160] or "vídeo",
             "url": url, "duration": dur if isinstance(dur, (int, float)) else None,
             "status": "pending", "job_id": None, "error": None,
@@ -1094,6 +1179,12 @@ async def playlist_submit(request: Request, _: bool = Depends(require_auth)):
         "task": str(data.get("task") or "transcribe"), "status": "running",
         "items": items,
     }
+    used = {it["group"] for it in items if it["group"] is not None}
+    if len(groups) > 1 and len(used) > 1:
+        pl["groups"] = groups
+    else:  # um grupo só: playlist "plana", como antes
+        for it in items:
+            it.pop("group", None)
     PLAYLISTS[pid] = pl
     _pl_start(pl)
     return {"playlist_id": pid, "count": len(items)}
@@ -1206,10 +1297,15 @@ def playlist_zip(pid: str, fmt: str = "both", _: bool = Depends(require_auth)):
         raise HTTPException(404, "Nenhuma transcrição concluída nesta playlist ainda.")
     exts = {"txt": ("txt",), "srt": ("srt",)}.get(fmt, ("txt", "srt"))
     width = max(2, len(str(len(pl["items"]))))
+    groups = pl.get("groups") or []
+    gw = len(str(len(groups)))
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for it in items:
             base = f"{str(it['index']).zfill(width)} - {_safe_fn(it['title'])}"
+            g = it.get("group")
+            if groups and isinstance(g, int) and g < len(groups):
+                base = f"{str(g + 1).zfill(gw)} - {_safe_fn(groups[g]['title'], 60)}/{base}"
             for ext in exts:
                 p = os.path.join(RESULT_DIR, f"{it['job_id']}.{ext}")
                 if not os.path.isfile(p):
@@ -1237,7 +1333,19 @@ def playlist_all_txt(pid: str, _: bool = Depends(require_auth)):
     if pl.get("url"):
         parts.append(f"{pl['url']}\n")
     parts.append(f"{len(items)} de {len(pl['items'])} vídeos transcritos\n")
+    groups = pl.get("groups") or []
+    if groups:
+        parts.append("\nConteúdo:\n" + "".join(
+            f"  {i + 1}. {g['title']}\n" for i, g in enumerate(groups)))
+    cur_group = -1
     for it in items:
+        g = it.get("group")
+        if groups and isinstance(g, int) and g < len(groups) and g != cur_group:
+            cur_group = g
+            gt = f"[{g + 1}] {groups[g]['title']}"
+            parts.append(f"\n\n\n{'#' * min(80, max(10, len(gt)))}\n{gt}\n"
+                         f"{groups[g]['url'] + chr(10) if groups[g].get('url') else ''}"
+                         f"{'#' * min(80, max(10, len(gt)))}\n")
         with open(os.path.join(RESULT_DIR, f"{it['job_id']}.txt"), encoding="utf-8") as fh:
             body = transcriber.to_lines(fh.read())
         head = f"{it['index']}. {it['title']}"
