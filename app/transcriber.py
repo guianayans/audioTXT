@@ -417,11 +417,20 @@ GPU_RETRY_AFTER = 60.0
 _gpu_failed_at = 0.0
 
 
+def _free_vram_mb() -> float | None:
+    try:
+        g = (metrics.read_metrics().get("gpus") or [None])[0]
+        return float(g["mem_total_mb"]) - float(g["mem_used_mb"]) if g else None
+    except Exception:
+        return None
+
+
 def _try_gpu(repo: str, model_id: str, log, retries: int) -> "LoadedModel | None":
     global _gpu_failed_at
     import gc
     # reserva a placa no SYNAPSE (ele descarrega o modelo dele e segura a fila)
-    if not gpu_lease.acquire("whisper", log):
+    need_mb = MODELS_BY_ID[model_id]["size_mb"] * 1.3 + 1200  # pesos fp16 + ativações
+    if not gpu_lease.acquire("whisper", log, free_enough=lambda: (_free_vram_mb() or 0) >= need_mb):
         _gpu_failed_at = time.time()
         gpu_lease.release("whisper")
         return None

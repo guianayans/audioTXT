@@ -65,7 +65,7 @@ def _renew_loop():
             _last_state.update(st)
 
 
-def acquire(holder: str, log=lambda *_: None) -> bool:
+def acquire(holder: str, log=lambda *_: None, free_enough=None) -> bool:
     """Reserva a GPU para `holder` e espera o SYNAPSE liberar a VRAM.
 
     Devolve True quando pode carregar (ou quando a reserva está desligada /
@@ -91,6 +91,14 @@ def acquire(holder: str, log=lambda *_: None) -> bool:
             if told:
                 log("GPU liberada pelo Synapse ✓")
             return True
+        # a reserva já está valendo (o SYNAPSE não carrega mais nada); se a VRAM
+        # livre medida aqui já basta, não precisa esperar a confirmação dele
+        if not st.get("inflight") and free_enough is not None:
+            try:
+                if free_enough():
+                    return True
+            except Exception:
+                pass
         if not told:
             n = st.get("inflight") or 0
             log("Pedindo a GPU ao Synapse — aguardando ele terminar"

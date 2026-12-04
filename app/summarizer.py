@@ -271,7 +271,9 @@ def _ensure_loaded(model_id: str, log=lambda *_: None, prefer_cpu: bool = False)
         force_cpu = prefer_cpu or os.environ.get("AUDIOTXT_DEVICE", "auto") == "cpu"
         # reserva a placa no SYNAPSE antes de medir a VRAM livre
         from . import gpu_lease
-        if not force_cpu and not gpu_lease.acquire("summary", log):
+        need_mb = SUMMARY_BY_ID[model_id]["size_mb"] * 1.15 + 700
+        if not force_cpu and not gpu_lease.acquire(
+                "summary", log, free_enough=lambda: (_free_vram_mb() or 0) >= need_mb):
             force_cpu = True
         free = None if force_cpu else _free_vram_mb()
         need = size_mb * 1.15 + 700  # pesos + buffers/contexto, com folga
