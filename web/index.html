@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-<link rel="stylesheet" href="/static/app.css?v=19" />
+<link rel="stylesheet" href="/static/app.css?v=20" />
 </head>
 <body>
 <div class="app">
@@ -102,7 +102,7 @@
                          placeholder="Cole um link do YouTube ou de um vídeo…" />
                   <button class="btn-primary" id="urlBtn">Transcrever link ▸</button>
                 </div>
-                <p class="muted tiny url-hint">O servidor baixa o áudio direto — funciona com YouTube e centenas de outros sites.</p>
+                <p class="muted tiny url-hint">O servidor baixa o áudio direto — funciona com YouTube e centenas de outros sites. Links de <strong>playlist</strong> transcrevem todos os vídeos.</p>
               </div>
               <div class="opts" id="transcribeOpts">
                 <label class="mini">Idioma
@@ -126,6 +126,32 @@
                 </label>
               </div>
             </div>
+
+            <!-- seleção dos vídeos de uma playlist -->
+            <div class="card pl-pick hidden" id="plPick">
+              <div class="pl-head">
+                <div class="pl-head-main">
+                  <span class="pl-ico">▤</span>
+                  <div class="pl-title-wrap">
+                    <strong id="plPickTitle">Playlist</strong>
+                    <div class="muted tiny" id="plPickMeta">—</div>
+                  </div>
+                </div>
+                <button class="icon-btn" id="plPickClose" title="Fechar">✕</button>
+              </div>
+              <div class="pl-pick-tools">
+                <label class="mini check"><input type="checkbox" id="plPickAll" checked /> <span>Selecionar todos</span></label>
+                <span class="muted tiny" id="plPickSel"></span>
+              </div>
+              <div class="pl-pick-list" id="plPickList"></div>
+              <div class="pl-pick-actions">
+                <button class="btn-ghost hidden" id="plPickSingle">Só este vídeo</button>
+                <button class="btn-primary" id="plPickGo">Transcrever ▸</button>
+              </div>
+            </div>
+
+            <!-- playlists em andamento -->
+            <div id="plRunning"></div>
 
             <!-- card da transcrição ativa -->
             <div class="card job-card hidden" id="jobCard">
@@ -294,6 +320,6 @@
 <div class="toast" id="toast"></div>
 
 <script src="/static/vendor/chart.min.js"></script>
-<script src="/static/app.js?v=19"></script>
+<script src="/static/app.js?v=20"></script>
 </body>
 </html>

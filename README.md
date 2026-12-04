@@ -24,6 +24,7 @@ Whisper (via [faster-whisper](https://github.com/SYSTRAN/faster-whisper) / CTran
 - **Extrair só o áudio no navegador** antes de enviar — converte vídeos / áudios pesados para 16 kHz mono *antes* do upload (ex.: um vídeo de 1 GB vira poucos MB). Aparece só quando realmente ajuda.
 - **Editor de transcrição** com timestamps, **player com waveform** sincronizado, busca com destaque, edição do texto, cópia e **exportação `.txt` / `.srt`**.
 - **Biblioteca** com histórico persistente: reabrir, rebaixar `.txt`/`.srt` e apagar.
+- **Playlists inteiras do YouTube** — cole o link da playlist, escolha os vídeos e o servidor transcreve um por vez (um vídeo com erro não para os outros). Os resultados ficam agrupados numa pasta na Biblioteca, com download **por vídeo**, **.zip** (`.txt`/`.srt` numerados) ou **um `.txt` único** com tudo junto. Dá para parar, retomar e tentar de novo os que falharam — inclusive depois de reiniciar o servidor. (`AUDIOTXT_PLAYLIST_PAUSE`, padrão 3 s, define a pausa entre vídeos.)
 - **Painel técnico** recolhível com CPU, RAM, GPU, VRAM, temperatura, potência (via NVML) e armazenamento — tudo real.
 - **Gravação pelo microfone** direto no navegador.
 - Tema **claro/escuro**, responsivo (desktop, tablet e celular) e login por senha.

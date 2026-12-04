@@ -61,7 +61,8 @@ $("themeBtn2").addEventListener("click", toggleTheme);
 // ---------- conta ----------
 $("avatarBtn").addEventListener("click", ()=>$("accountMenu").classList.toggle("open"));
 document.addEventListener("click",(e)=>{ if(!e.target.closest(".top-icons")) $("accountMenu").classList.remove("open");
-  if(!e.target.closest(".export-wrap")) $("exportMenu").classList.remove("open"); });
+  if(!e.target.closest(".export-wrap")){ $("exportMenu").classList.remove("open");
+    document.querySelectorAll(".pl-dl-menu.open").forEach((m)=>m.classList.remove("open")); } });
 async function logout(){ await fetch("/api/logout",{method:"POST"}); location.href="/login"; }
 $("logoutBtn").addEventListener("click", logout);
 $("logoutBtn2").addEventListener("click", logout);
@@ -87,6 +88,7 @@ async function init() {
   startMetrics();
   await loadHistory();
   resumeActive();
+  resumePlaylists();
   reconnectSummaries();
 }
 
@@ -379,14 +381,17 @@ function startTranscription(){
 }
 
 // ---------- transcrever a partir de um link (YouTube/vídeo) ----------
-$("urlBtn").addEventListener("click", startUrlTranscription);
+$("urlBtn").addEventListener("click", ()=>startUrlTranscription());
 $("urlInput").addEventListener("keydown",(e)=>{ if(e.key==="Enter"){ e.preventDefault(); startUrlTranscription(); } });
-async function startUrlTranscription(){
+const isPlaylistUrl=(u)=>/[?&]list=|\/playlist\b|\/sets\//i.test(u);
+async function startUrlTranscription(forceSingle){
   const url=$("urlInput").value.trim();
   if(!url){ toast("Cole um link"); return; }
   if(!/^https?:\/\//i.test(url)){ toast("Link inválido (use http/https)"); return; }
   const model=selectedModel; const m=MODELS.find((x)=>x.id===model);
   if(m && !m.downloaded){ toast(`Baixe o modelo "${m.label}" primeiro (aba Modelos)`); switchView("models"); return; }
+  if(forceSingle!==true && isPlaylistUrl(url)){ openPlaylistPicker(url); return; }
+  $("plPick").classList.add("hidden");
   const lang=$("language").value, task=$("task").value;
   currentFile=null; currentSegments=[];
   $("jobCard").classList.remove("hidden");
@@ -407,6 +412,151 @@ async function startUrlTranscription(){
     localStorage.setItem(ACTIVE_KEY,res.job_id);
     connectStream(res.job_id);
   }catch(err){ $("urlBtn").disabled=false; fail(err && err.message ? err.message : "Falha ao baixar o link"); }
+}
+
+// ---------- playlist: escolher os vídeos ----------
+let plProbe=null;
+async function openPlaylistPicker(url){
+  const box=$("plPick"); box.classList.remove("hidden");
+  $("plPickTitle").textContent="Lendo a playlist…";
+  $("plPickMeta").textContent=url.replace(/^https?:\/\//,"").slice(0,70);
+  $("plPickList").innerHTML='<div class="pl-loading"><div class="progress-track"><div class="progress-bar indeterminate"></div></div><span class="muted tiny">Buscando a lista de vídeos no servidor…</span></div>';
+  $("plPickGo").disabled=true; $("plPickSingle").classList.add("hidden"); $("plPickSel").textContent="";
+  $("urlBtn").disabled=true;
+  box.scrollIntoView({ behavior:"smooth", block:"nearest" });
+  try{
+    const r=await fetch("/api/playlist/probe",{ method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify({ url }) });
+    if(!r.ok){ let d="Falha ao ler a playlist"; try{d=(await r.json()).detail||d;}catch(_){ } throw new Error(d); }
+    plProbe=await r.json(); plProbe.url=url;
+  }catch(err){
+    $("plPickTitle").textContent="Não deu para ler a playlist";
+    $("plPickList").innerHTML=`<p class="muted tiny pl-err">${esc(err.message||"erro")}</p>`;
+    if(/[?&]v=/.test(url)) $("plPickSingle").classList.remove("hidden");
+    $("urlBtn").disabled=false; return;
+  }
+  $("urlBtn").disabled=false;
+  const total=plProbe.entries.reduce((a,e)=>a+(e.duration||0),0);
+  $("plPickTitle").textContent=plProbe.title;
+  $("plPickMeta").textContent=`${plProbe.count} vídeos${total?" · "+fmtTime(total)+" no total":""}`;
+  $("plPickSingle").classList.toggle("hidden", !plProbe.video_id);
+  $("plPickList").innerHTML=plProbe.entries.map((e,i)=>`<label class="pl-pick-row${e.available?"":" off"}${e.id&&e.id===plProbe.video_id?" cur":""}">
+    <input type="checkbox" data-i="${i}" ${e.available?"checked":""} />
+    <span class="pl-idx">${i+1}</span><span class="pl-pick-name">${esc(e.title)}</span>
+    <span class="muted tiny">${e.available?(e.duration?fmtClock(e.duration):""):"indisponível"}</span></label>`).join("");
+  $("plPickList").querySelectorAll("input").forEach((c)=>c.addEventListener("change",updatePickSel));
+  updatePickSel();
+}
+function pickedEntries(){ return [...$("plPickList").querySelectorAll("input:checked")].map((c)=>plProbe.entries[+c.dataset.i]); }
+function updatePickSel(){
+  if(!plProbe) return; const sel=pickedEntries(); const dur=sel.reduce((a,e)=>a+(e.duration||0),0);
+  $("plPickSel").textContent=`${sel.length} selecionado(s)${dur?" · "+fmtTime(dur):""}`;
+  $("plPickGo").disabled=!sel.length;
+  $("plPickGo").textContent=sel.length?`Transcrever ${sel.length} vídeo${sel.length>1?"s":""} ▸`:"Transcrever ▸";
+  const all=$("plPickList").querySelectorAll("input"); $("plPickAll").checked=sel.length===all.length;
+}
+$("plPickAll").addEventListener("change",(e)=>{ $("plPickList").querySelectorAll("input").forEach((c)=>{ c.checked=e.target.checked; }); updatePickSel(); });
+$("plPickClose").addEventListener("click",()=>{ $("plPick").classList.add("hidden"); plProbe=null; });
+$("plPickSingle").addEventListener("click",()=>{ $("plPick").classList.add("hidden"); startUrlTranscription(true); });
+$("plPickGo").addEventListener("click", async ()=>{
+  const items=pickedEntries(); if(!items.length||!plProbe) return;
+  const model=selectedModel; const m=MODELS.find((x)=>x.id===model);
+  if(m && !m.downloaded){ toast(`Baixe o modelo "${m.label}" primeiro (aba Modelos)`); switchView("models"); return; }
+  $("plPickGo").disabled=true;
+  try{
+    const r=await fetch("/api/playlist/submit",{ method:"POST", headers:{ "Content-Type":"application/json" },
+      body:JSON.stringify({ url:plProbe.url, title:plProbe.title, items, model, language:$("language").value, task:$("task").value }) });
+    if(!r.ok){ let d="Falha"; try{d=(await r.json()).detail||d;}catch(_){ } throw new Error(d); }
+    const d=await r.json();
+    $("plPick").classList.add("hidden"); plProbe=null; $("urlInput").value="";
+    toast(`${d.count} vídeos na fila ✓`); watchPlaylist(d.playlist_id, true); loadHistory();
+  }catch(err){ $("plPickGo").disabled=false; toast("⚠ "+(err.message||"falha")); }
+});
+
+// ---------- playlist: progresso ao vivo (polling — sobrevive a reload) ----------
+const plTimers={}; const plLastDone={};
+function stopPlPoll(pid){ clearTimeout(plTimers[pid]); delete plTimers[pid]; }
+function watchPlaylist(pid, scroll){
+  if(plTimers[pid]) return;
+  let card=document.querySelector(`.pl-card[data-pl="${pid}"]`);
+  if(!card){ card=document.createElement("div"); card.className="card pl-card"; card.dataset.pl=pid;
+    card.innerHTML='<p class="muted tiny">Carregando playlist…</p>'; $("plRunning").prepend(card); }
+  if(scroll) card.scrollIntoView({ behavior:"smooth", block:"nearest" });
+  const tick=async ()=>{
+    let pl; try{ const r=await fetch(`/api/playlist/${pid}`);
+      if(r.status===404){ card.remove(); stopPlPoll(pid); return; } pl=await r.json(); }
+    catch(_){ plTimers[pid]=setTimeout(tick, 4000); return; }
+    renderPlCard(card, pl);
+    const done=pl.counts.done+pl.counts.error;
+    if(plLastDone[pid]!=null && done!==plLastDone[pid]) loadHistory();
+    plLastDone[pid]=done;
+    if(pl.status==="running") plTimers[pid]=setTimeout(tick, 2000);
+    else { stopPlPoll(pid); if(plLastDone[pid]!=null) loadHistory();
+      if(pl.status==="done") toast(`Playlist concluída ✓ (${pl.counts.done}/${pl.counts.total})`); }
+  };
+  plTimers[pid]=setTimeout(tick, 0);
+}
+function renderPlCard(card, pl){
+  const c=pl.counts; const cur=pl.items.find((it)=>["fetching","queued","running"].includes(it.status));
+  const frac=c.total ? (c.done+c.error+c.skipped+(cur?(cur.progress||0):0))/c.total : 0;
+  const running=pl.status==="running"; const stopping=running && pl.cancel;
+  // tempo restante: média dos vídeos já feitos (tempo de processamento / duração) × duração que falta
+  let eta="";
+  if(running){ const fin=pl.items.filter((it)=>it.status==="done" && it.elapsed && it.duration);
+    const ratio=fin.length ? fin.reduce((a,it)=>a+it.elapsed,0)/fin.reduce((a,it)=>a+it.duration,0) : null;
+    const left=pl.items.filter((it)=>it.status==="pending").reduce((a,it)=>a+(it.duration||0),0);
+    const t=(cur&&cur.eta?cur.eta:0)+(ratio?left*ratio:0);
+    if(t>0 && (ratio||cur)) eta=` · faltam ~${fmtTime(t)}`; }
+  const open=card.classList.contains("list-open");
+  const menuOpen=!!card.querySelector(".pl-dl-menu.open");
+  const listScroll=card.querySelector(".pl-items")?.scrollTop||0;
+  card.innerHTML=`<div class="pl-head"><div class="pl-head-main"><span class="pl-ico">▤</span>
+      <div class="pl-title-wrap"><strong>${esc(pl.title)}</strong>
+      <div class="muted tiny">${c.done} de ${c.total} transcritos${c.error?` · ${c.error} com erro`:""}${eta}${running?"":" · "+(PL_STATUS[pl.status]||pl.status)}</div></div></div>
+    <div class="pl-head-actions">
+      ${c.done?`<div class="export-wrap"><button class="btn-soft pl-dl" type="button">⬇ Baixar tudo ⌄</button><div class="menu-pop pl-dl-menu">
+        <a href="/api/playlist/${pl.id}/download.zip?fmt=both" download>.zip — .txt + .srt por vídeo</a>
+        <a href="/api/playlist/${pl.id}/download.zip?fmt=txt" download>.zip — só .txt</a>
+        <a href="/api/playlist/${pl.id}/download.zip?fmt=srt" download>.zip — só .srt</a>
+        <a href="/api/playlist/${pl.id}/all.txt" download>.txt único (tudo junto)</a></div></div>`:""}
+      ${running?(stopping?`<button class="btn-ghost pl-resume" type="button" title="Continuar sem parar">Não parar</button>`
+        :`<button class="btn-ghost pl-stop" type="button" title="Termina o vídeo atual e para">Parar</button>`)
+        :((c.pending+c.skipped+c.error)?`<button class="btn-soft pl-resume" type="button">↻ Retomar (${c.pending+c.skipped+c.error})</button>`:"")}
+      ${running?"":`<button class="icon-btn pl-close" type="button" title="Fechar (continua na Biblioteca)">✕</button>`}
+    </div></div>
+    <div class="progress-track pl-progress"><div class="progress-bar" style="width:${(frac*100).toFixed(1)}%"></div></div>
+    ${cur?`<div class="pl-current"><span class="pl-st running">●</span><span class="pl-cur-name">${cur.index}. ${esc(cur.title)}</span>
+      <span class="muted tiny">${esc(cur.stage||IT_LABEL[cur.status]||"")}${cur.status==="running"?` · ${Math.round((cur.progress||0)*100)}%`:""}</span></div>`
+      :(stopping?'<div class="pl-current muted tiny">Parando após o vídeo atual…</div>':"")}
+    ${stopping&&cur?'<div class="muted tiny pl-stopping">Vai parar ao terminar este vídeo.</div>':""}
+    <button class="pl-toggle muted tiny" type="button">${open?"▾ Esconder vídeos":"▸ Ver todos os vídeos"}</button>
+    <div class="pl-items">${pl.items.map((it)=>plItemRow(it)).join("")}</div>`;
+  if(open){ const l=card.querySelector(".pl-items"); l.scrollTop=listScroll; }
+  if(menuOpen){ const mm=card.querySelector(".pl-dl-menu"); if(mm) mm.classList.add("open"); }
+  card.querySelector(".pl-toggle").onclick=()=>{ card.classList.toggle("list-open"); renderPlCard(card, pl); };
+  const dl=card.querySelector(".pl-dl"); if(dl) dl.onclick=(e)=>{ e.stopPropagation(); card.querySelector(".pl-dl-menu").classList.toggle("open"); };
+  const st=card.querySelector(".pl-stop"); if(st) st.onclick=()=>{ st.disabled=true;
+    fetch(`/api/playlist/${pl.id}/cancel`,{method:"POST"}).then(()=>toast("Vai parar após o vídeo atual")); };
+  const rs=card.querySelector(".pl-resume"); if(rs) rs.onclick=()=>resumePlaylist(pl.id);
+  const cl=card.querySelector(".pl-close"); if(cl) cl.onclick=()=>{ card.remove(); };
+}
+function plItemRow(it){
+  const links = it.status==="done" && it.job_id ? `<a class="m-btn" href="/api/result/${it.job_id}.txt" download>.txt</a>
+    <a class="m-btn" href="/api/result/${it.job_id}.srt" download>.srt</a>` : "";
+  const extra = it.status==="error" ? `<span class="pl-err-msg" title="${esc(it.error||"")}">${esc((it.error||"erro").slice(0,90))}</span>`
+    : `<span class="muted tiny">${it.status==="done"?(it.duration?fmtClock(it.duration):""):(IT_LABEL[it.status]||"")}</span>`;
+  return `<div class="pl-item ${it.status}"><span class="pl-st ${it.status}">${plIcon(it.status)}</span>
+    <span class="pl-item-name">${it.index}. ${esc(it.title)}</span>${extra}<span class="pl-item-links">${links}</span></div>`;
+}
+function resumePlaylist(pid){
+  fetch(`/api/playlist/${pid}/resume`,{method:"POST"}).then((r)=>r.json()).then((d)=>{
+    if(d.status==="running"){ toast(d.requeued?`Retomando ${d.requeued} vídeo(s)…`:"Continuando…");
+      stopPlPoll(pid); switchView("new"); watchPlaylist(pid, true); loadHistory(); }
+    else toast("Nada para retomar"); }).catch(()=>toast("⚠ Falha ao retomar"));
+}
+// Ao abrir/recarregar a página: religa as playlists que estão rodando no servidor.
+async function resumePlaylists(){
+  let d; try{ d=await fetch("/api/playlist/active").then((r)=>r.json()); }catch(_){ return; }
+  (d.ids||[]).forEach((pid)=>watchPlaylist(pid, false));
 }
 
 // Extrai só o áudio (16 kHz mono WAV) no navegador quando a opção está ligada e
@@ -507,8 +657,25 @@ function connectStream(jobId){
     buildSegmentsPlain(); setEditorTools(currentSegments.length>0);
     $("startBtn").disabled=false; $("urlBtn").disabled=false; $("urlInput").value=""; es.close(); localStorage.removeItem(ACTIVE_KEY);
     loadHistory(); loadModels(selectedModel); toast("Transcrição concluída ✓"); });
-  es.addEventListener("error",(e)=>{ let msg="Falha na transcrição"; try{msg=JSON.parse(e.data).message;}catch(_){}
-    fail(msg); es.close(); });
+  es.addEventListener("error",(e)=>{ es.close();
+    // sem dados = a conexão caiu (rede, proxy, servidor reiniciando) — o job
+    // continua no servidor; reconecta em vez de dar como falha.
+    if(e.data===undefined){ reconnectStream(jobId); return; }
+    let msg="Falha na transcrição"; try{msg=JSON.parse(e.data).message;}catch(_){}
+    fail(msg); });
+}
+let reconnTimer=null, reconnTries=0;
+function reconnectStream(jobId){
+  clearTimeout(reconnTimer);
+  $("stageLabel").textContent="Conexão perdida — reconectando…";
+  reconnTimer=setTimeout(async ()=>{
+    if(currentJob!==jobId) return;               // usuário já começou outra coisa
+    let s=null; try{ s=await fetch(`/api/transcribe/${jobId}/status`).then((r)=>r.ok?r.json():null); }catch(_){}
+    if(!s){ if(++reconnTries<=40) reconnectStream(jobId); else fail("Sem conexão com o servidor"); return; }
+    reconnTries=0;
+    if(!s.found){ fail("A transcrição não está mais no servidor (ele pode ter reiniciado)"); return; }
+    connectStream(jobId);                         // reenvia tudo desde o início (texto + progresso)
+  }, Math.min(1000*(1+reconnTries), 5000));
 }
 function addSegRow(d){
   const row=document.createElement("div"); row.className="seg-row";
@@ -534,12 +701,18 @@ function collectSegEdited(){ return [...document.querySelectorAll("#transcript .
 
 async function resumeActive(){
   const jobId=localStorage.getItem(ACTIVE_KEY); if(!jobId) return;
-  try { const s=await fetch(`/api/transcribe/${jobId}/status`).then((r)=>r.json());
-    if(s.found && (s.status==="running"||s.status==="queued"||s.status==="fetching")){ $("jobCard").classList.remove("hidden");
-      $("jobName").textContent=(s.status==="fetching"?"Baixando do link…":(s.name||"áudio"));
-      $("startBtn").classList.add("hidden"); $("player").classList.add("hidden"); connectStream(jobId); }
-    else localStorage.removeItem(ACTIVE_KEY);
-  } catch(_){ localStorage.removeItem(ACTIVE_KEY); }
+  let s;
+  try { const r=await fetch(`/api/transcribe/${jobId}/status`);
+    if(!r.ok){ setTimeout(resumeActive, 3000); return; }   // servidor subindo: tenta de novo, sem esquecer o job
+    s=await r.json(); }
+  catch(_){ setTimeout(resumeActive, 3000); return; }
+  if(s.found && (s.status==="running"||s.status==="queued"||s.status==="fetching")){ $("jobCard").classList.remove("hidden");
+    $("jobName").textContent=(s.status==="fetching"?"Baixando do link…":(s.name||"áudio"));
+    $("startBtn").classList.add("hidden"); $("player").classList.add("hidden"); connectStream(jobId); return; }
+  localStorage.removeItem(ACTIVE_KEY);
+  if(s.found && s.status==="done") toast("A transcrição terminou enquanto a página recarregava — está na Biblioteca ✓");
+  else if(s.found && s.status==="error") toast("⚠ A transcrição falhou: "+(s.error||"erro"));
+  else if(!s.found) toast("A transcrição anterior não está mais no servidor (ele pode ter reiniciado).");
 }
 
 // ---------- abas ----------
@@ -697,34 +870,106 @@ function mdToHtml(md){
 
 // ---------- biblioteca / histórico ----------
 let HISTORY=[];
+let PLAYLIST_LIB=[];
+const openFolders=new Set();
 async function loadHistory(){
-  let data; try { data=await fetch("/api/history").then((r)=>r.json()); } catch(_){ return; }
-  HISTORY=data.items||[]; $("navHistCount").textContent = HISTORY.length || "";
-  renderHistory(HISTORY);
+  let data, pls;
+  try { [data, pls]=await Promise.all([fetch("/api/history").then((r)=>r.json()),
+    fetch("/api/playlists").then((r)=>r.json()).catch(()=>({items:[]}))]); } catch(_){ return; }
+  HISTORY=data.items||[]; PLAYLIST_LIB=pls.items||[];
+  $("navHistCount").textContent = HISTORY.length || "";
+  renderHistory();
 }
-function renderHistory(items){
+function renderHistory(){
+  const q=($("libSearch").value||"").trim().toLowerCase();
+  const match=(m)=>!q || (m.orig_name||"").toLowerCase().includes(q);
+  const plIds=new Set(PLAYLIST_LIB.map((p)=>p.id));
+  const loose=HISTORY.filter((m)=>!(m.playlist_id && plIds.has(m.playlist_id)) && match(m));
+  const byJob=Object.fromEntries(HISTORY.map((m)=>[m.job_id,m]));
+  const folders=PLAYLIST_LIB.map((pl)=>{
+    const titleHit=!q || (pl.title||"").toLowerCase().includes(q);
+    const kids=pl.items.filter((it)=>titleHit || (it.title||"").toLowerCase().includes(q));
+    return { pl, kids, show: titleHit || kids.length>0 };
+  }).filter((f)=>f.show);
   const wrap=$("historyList");
-  if(!items.length){ wrap.innerHTML='<p class="muted placeholder">Nenhuma transcrição ainda. As concluídas ficam salvas aqui.</p>'; return; }
+  if(!loose.length && !folders.length){
+    wrap.innerHTML = q ? '<p class="muted placeholder">Nada encontrado.</p>'
+      : '<p class="muted placeholder">Nenhuma transcrição ainda. As concluídas ficam salvas aqui.</p>'; return; }
   wrap.innerHTML="";
-  items.forEach((m)=>{
-    const row=document.createElement("div"); row.className="hist-item"; row.dataset.id=m.job_id;
-    row.innerHTML=`<div class="hist-head"><div class="hist-main">
-      <span class="hist-name">${esc(m.orig_name||"áudio")}</span>
-      <span class="muted tiny">${fmtDate(m.date)} · ${m.duration?fmtClock(m.duration):"—"} · ${m.model||""} · ${m.chars||0} car.</span>
-      </div><div class="hist-actions">
-      <a class="m-btn" href="/api/result/${m.job_id}.txt" download>.txt</a>
-      <a class="m-btn" href="/api/result/${m.job_id}.srt" download>.srt</a>
-      ${histSummaryActions(m)}
-      <button class="m-btn hist-del" type="button" title="Apagar">✕</button></div></div>
-      <div class="hist-body"></div>`;
-    row.querySelector(".hist-head").addEventListener("click",(e)=>{ if(e.target.closest("a")||e.target.closest("button")) return;
-      toggleHist(row,m.job_id); });
-    row.querySelector(".hist-del").onclick=()=>delHist(m.job_id,m.orig_name);
-    row.querySelectorAll(".hist-sum").forEach((b)=>{ b.onclick=()=>genHistSummary(m.job_id,row,b.dataset.style); });
-    row.querySelectorAll(".m-sumdel").forEach((b)=>{ b.onclick=()=>delHistSummary(m.job_id,b.dataset.style); });
-    wrap.appendChild(row);
-    if(libSummaryES[m.job_id]){ const b=row.querySelector(".hist-sum"); if(b){ b.disabled=true; b.textContent="gerando…"; } }
-  });
+  // playlists e avulsos misturados por data (mais recentes primeiro)
+  const entries=[...folders.map((f)=>({ts:f.pl.created||0, el:()=>plFolderRow(f.pl, f.kids, byJob, !!q)})),
+    ...loose.map((m)=>({ts:m.date||0, el:()=>histRow(m)}))].sort((a,b)=>b.ts-a.ts);
+  entries.forEach((e)=>wrap.appendChild(e.el()));
+}
+function histRow(m){
+  const row=document.createElement("div"); row.className="hist-item"; row.dataset.id=m.job_id;
+  row.innerHTML=`<div class="hist-head"><div class="hist-main">
+    <span class="hist-name">${esc(m.orig_name||"áudio")}</span>
+    <span class="muted tiny">${fmtDate(m.date)} · ${m.duration?fmtClock(m.duration):"—"} · ${m.model||""} · ${m.chars||0} car.</span>
+    </div><div class="hist-actions">
+    <a class="m-btn" href="/api/result/${m.job_id}.txt" download>.txt</a>
+    <a class="m-btn" href="/api/result/${m.job_id}.srt" download>.srt</a>
+    ${histSummaryActions(m)}
+    <button class="m-btn hist-del" type="button" title="Apagar">✕</button></div></div>
+    <div class="hist-body"></div>`;
+  row.querySelector(".hist-head").addEventListener("click",(e)=>{ if(e.target.closest("a")||e.target.closest("button")) return;
+    toggleHist(row,m.job_id); });
+  row.querySelector(".hist-del").onclick=()=>delHist(m.job_id,m.orig_name);
+  row.querySelectorAll(".hist-sum").forEach((b)=>{ b.onclick=()=>genHistSummary(m.job_id,row,b.dataset.style); });
+  row.querySelectorAll(".m-sumdel").forEach((b)=>{ b.onclick=()=>delHistSummary(m.job_id,b.dataset.style); });
+  if(libSummaryES[m.job_id]){ const b=row.querySelector(".hist-sum"); if(b){ b.disabled=true; b.textContent="gerando…"; } }
+  return row;
+}
+const PL_STATUS={ running:"em andamento", done:"concluída", cancelled:"parada", interrupted:"interrompida" };
+function plMetaLine(pl){
+  const c=pl.counts||{}; const bits=[`${c.done||0} de ${c.total||0} transcritos`];
+  if(c.error) bits.push(`${c.error} com erro`);
+  if(pl.status && pl.status!=="done") bits.push(PL_STATUS[pl.status]||pl.status);
+  return bits.join(" · ");
+}
+function plFolderRow(pl, kids, byJob, forceOpen){
+  const c=pl.counts||{};
+  const row=document.createElement("div"); row.className="hist-item pl-folder"; row.dataset.pl=pl.id;
+  const canResume = pl.status!=="running" && ((c.pending||0)+(c.skipped||0)+(c.error||0))>0;
+  row.innerHTML=`<div class="hist-head"><div class="hist-main">
+    <span class="hist-name"><span class="pl-folder-ico">▤</span> ${esc(pl.title||"Playlist")}</span>
+    <span class="muted tiny">${fmtDate(pl.created)} · ${plMetaLine(pl)}</span>
+    </div><div class="hist-actions">
+    ${c.done?`<a class="m-btn" href="/api/playlist/${pl.id}/download.zip?fmt=both" download title="Um arquivo .txt e .srt por vídeo, num .zip">⬇ .zip</a>
+    <a class="m-btn" href="/api/playlist/${pl.id}/all.txt" download title="Todas as transcrições juntas num único .txt">⬇ .txt único</a>`:""}
+    ${canResume?`<button class="m-btn pl-resume" type="button" title="Transcrever os vídeos que faltam / falharam">↻ Retomar</button>`:""}
+    <button class="m-btn hist-del" type="button" title="Apagar playlist">✕</button></div></div>
+    <div class="pl-folder-body"></div>`;
+  const body=row.querySelector(".pl-folder-body");
+  const fill=()=>{ body.innerHTML="";
+    kids.forEach((it)=>{ const m=it.status==="done" && byJob[it.job_id];
+      if(m){ const r=histRow(m); r.querySelector(".hist-name").textContent=`${it.index}. ${it.title}`; body.appendChild(r); }
+      else body.appendChild(plStubRow(it)); });
+    if(!kids.length) body.innerHTML='<p class="muted tiny">Nenhum vídeo.</p>'; };
+  const open = forceOpen || openFolders.has(pl.id);
+  if(open){ row.classList.add("open"); fill(); }
+  row.querySelector(".hist-head").addEventListener("click",(e)=>{ if(e.target.closest("a")||e.target.closest("button")) return;
+    if(row.classList.toggle("open")){ openFolders.add(pl.id); fill(); } else { openFolders.delete(pl.id); body.innerHTML=""; } });
+  row.querySelector(".hist-del").onclick=()=>delPlaylist(pl);
+  const rb=row.querySelector(".pl-resume"); if(rb) rb.onclick=()=>resumePlaylist(pl.id);
+  return row;
+}
+const IT_LABEL={ pending:"na fila", fetching:"baixando…", queued:"aguardando…", running:"transcrevendo…",
+  error:"erro", skipped:"pulado", done:"concluído" };
+function plStubRow(it){
+  const r=document.createElement("div"); r.className="pl-stub "+(it.status||"");
+  const err = it.status==="error" && it.error ? ` — ${esc(it.error.slice(0,140))}` : "";
+  const missing = it.status==="done" ? " (arquivo apagado)" : "";
+  r.innerHTML=`<span class="pl-st">${plIcon(it.status)}</span><span class="pl-stub-name">${it.index}. ${esc(it.title)}</span>
+    <span class="muted tiny" title="${esc(it.error||"")}">${IT_LABEL[it.status]||it.status}${missing}${err}</span>`;
+  return r;
+}
+function plIcon(st){ return ({done:"✓", error:"⚠", skipped:"–", fetching:"↓", running:"●", queued:"…"})[st] || "○"; }
+function delPlaylist(pl){
+  if(!confirm(`Apagar a playlist "${pl.title}" e todas as ${pl.counts?.done||0} transcrições dela?`)) return;
+  fetch(`/api/playlist/${pl.id}`,{method:"DELETE"}).finally(()=>{ openFolders.delete(pl.id);
+    const card=document.querySelector(`.pl-card[data-pl="${pl.id}"]`); if(card) card.remove(); stopPlPoll(pl.id);
+    loadHistory(); toast("Playlist apagada"); });
 }
 function shortStyle(id){ return id==="topicos" ? "tópicos" : "resumo"; }
 function histSummaryActions(m){
@@ -780,8 +1025,7 @@ function delHistSummary(id,style){
 }
 function delHist(id,name){ if(!confirm(`Apagar a transcrição de "${name||"áudio"}"?`)) return;
   fetch(`/api/history/${id}`,{method:"DELETE"}).finally(()=>{ loadHistory(); toast("Transcrição apagada"); }); }
-$("libSearch").addEventListener("input",(e)=>{ const q=e.target.value.trim().toLowerCase();
-  renderHistory(HISTORY.filter((m)=>(m.orig_name||"").toLowerCase().includes(q))); });
+$("libSearch").addEventListener("input",()=>renderHistory());
 
 // ---------- painel técnico ----------
 $("techToggle").addEventListener("click",()=>$("techCard").classList.toggle("collapsed"));

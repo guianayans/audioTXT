@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import glob
 import itertools
+import json
 import os
 import re
 import shutil
@@ -45,6 +46,65 @@ def _probe_title(url: str) -> str | None:
     except Exception:
         pass
     return None
+
+
+def looks_like_playlist(url: str) -> bool:
+    """Heurística barata: link com ?list= ou /playlist (YouTube e afins)."""
+    return bool(re.search(r"[?&]list=|/playlist\b|/sets/", url or "", re.I))
+
+
+def probe_playlist(url: str, limit: int = 500) -> dict:
+    """Lê a lista de vídeos de uma playlist sem baixar nada (yt-dlp --flat-playlist).
+
+    Devolve {"title", "count", "entries": [{"id","title","url","duration","available"}]}.
+    """
+    url = (url or "").strip()
+    if not re.match(r"^https?://", url, re.I):
+        raise RuntimeError("Link inválido — use um endereço http/https.")
+    # um link de vídeo dentro da playlist (watch?v=…&list=…) → força a playlist
+    cmd = [YTDLP, "--flat-playlist", "--yes-playlist", "--dump-single-json",
+           "--no-warnings", "--playlist-end", str(limit), url]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("O YouTube demorou demais para responder. Tente de novo.")
+    except OSError as exc:
+        raise RuntimeError(f"yt-dlp indisponível no servidor ({exc}).")
+    if out.returncode != 0:
+        tail = (out.stderr or "").strip().splitlines()
+        raise RuntimeError("Não consegui ler essa playlist (privada, inexistente ou "
+                           f"link não suportado). {(tail[-1] if tail else '')[-200:]}")
+    try:
+        data = json.loads(out.stdout)
+    except ValueError:
+        raise RuntimeError("Resposta inesperada ao ler a playlist.")
+    raw = data.get("entries")
+    if raw is None:  # não é playlist: um vídeo só
+        raw = [data]
+    entries = []
+    for e in raw:
+        if not e:
+            continue
+        vid = str(e.get("id") or "")
+        link = e.get("webpage_url") or e.get("url") or ""
+        if not re.match(r"^https?://", link or "", re.I):
+            ie = (e.get("ie_key") or e.get("extractor_key") or "").lower()
+            if vid and ie.startswith("youtube"):
+                link = f"https://www.youtube.com/watch?v={vid}"
+            else:
+                continue
+        title = (e.get("title") or vid or "vídeo").strip()[:160]
+        # vídeos privados/apagados aparecem com títulos assim e sem duração
+        unavailable = bool(re.match(r"^\[(private|deleted|unavailable)", title, re.I)) \
+            or e.get("availability") in ("private", "needs_auth", "subscriber_only")
+        dur = e.get("duration")
+        entries.append({"id": vid, "title": title, "url": link,
+                        "duration": float(dur) if isinstance(dur, (int, float)) else None,
+                        "available": not unavailable})
+    if not entries:
+        raise RuntimeError("Nenhum vídeo encontrado nessa playlist.")
+    title = (data.get("title") or "Playlist").strip()[:160]
+    return {"title": title, "count": len(entries), "entries": entries}
 
 
 def download_media(url: str, dest_dir: str, job_id: str,

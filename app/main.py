@@ -14,6 +14,8 @@ import shutil
 import threading
 import time
 import uuid
+import zipfile
+from io import BytesIO
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, UploadFile
@@ -505,7 +507,8 @@ def transcribe_status(job_id: str, _: bool = Depends(require_auth)):
     job = JOBS.get(job_id)
     if job:
         return {"found": True, "status": job["status"], "name": job["name"],
-                "progress": job["progress"], "model": job["model"]}
+                "progress": job["progress"], "model": job["model"],
+                "error": job.get("error")}
     meta = _load_meta(job_id) if _ID_RE.match(job_id) else None
     if meta:
         return {"found": True, "status": "done",
@@ -522,11 +525,16 @@ def transcribe_stream(job_id: str, _: bool = Depends(require_auth)):
         last_seg = 0
         last_log = 0
         sent_start = False
+        last_beat = time.time()
         while True:
             job = JOBS.get(job_id)
             if not job:
                 yield sse("error", {"message": "Transcrição removida"})
                 return
+            # heartbeat: proxies/Cloudflare derrubam conexões mudas (~100 s)
+            if time.time() - last_beat > 15:
+                last_beat = time.time()
+                yield ": ping\n\n"
             while last_log < len(job["logs"]):
                 yield sse("log", {"message": job["logs"][last_log]})
                 last_log += 1
@@ -572,6 +580,11 @@ def _save_results(job_id: str, job: dict, done: dict):
         "elapsed": done.get("elapsed"), "speed": done.get("speed"),
         "chars": len(done["text"]), "segments": len(done.get("segments", [])),
     }
+    if job.get("playlist_id"):
+        meta["playlist_id"] = job["playlist_id"]
+        meta["playlist_index"] = job.get("playlist_index")
+    if job.get("source_url"):
+        meta["source_url"] = job["source_url"]
     with open(_meta_path(job_id), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False)
     job["base"] = base
@@ -873,6 +886,364 @@ def history_delete(job_id: str, _: bool = Depends(require_auth)):
     JOBS.pop(job_id, None)
     SUMMARY_JOBS.pop(job_id, None)
     return {"ok": True, "removed": removed}
+
+
+# --------------------------------------------------------------------------
+# Playlists — transcreve todos os vídeos de uma playlist, um por vez, e agrupa
+# os resultados. O estado fica em /data/results/playlists/<id>.json, então
+# sobrevive a reload da página e (parcialmente) a reinício do servidor.
+# --------------------------------------------------------------------------
+PLAYLIST_DIR = os.path.join(RESULT_DIR, "playlists")
+os.makedirs(PLAYLIST_DIR, exist_ok=True)
+PLAYLISTS: dict[str, dict] = {}
+_pl_lock = threading.RLock()
+PLAYLIST_PAUSE = float(os.environ.get("AUDIOTXT_PLAYLIST_PAUSE", "3"))
+_ITEM_ACTIVE = ("fetching", "queued", "running")
+
+
+def _pl_path(pid: str) -> str:
+    return os.path.join(PLAYLIST_DIR, f"{pid}.json")
+
+
+def _pl_save(pl: dict):
+    with _pl_lock:
+        if PLAYLISTS.get(pl["id"]) is not pl:  # apagada: não recria o arquivo
+            return
+        tmp = _pl_path(pl["id"]) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(pl, fh, ensure_ascii=False)
+        os.replace(tmp, _pl_path(pl["id"]))
+
+
+def _pl_load_all():
+    """Carrega as playlists do disco. As que estavam rodando quando o servidor
+    caiu ficam como 'interrompida' (dá para retomar pela tela)."""
+    for fn in os.listdir(PLAYLIST_DIR):
+        if not fn.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(PLAYLIST_DIR, fn), encoding="utf-8") as fh:
+                pl = json.load(fh)
+        except Exception:
+            continue
+        changed = False
+        for it in pl.get("items", []):
+            if it.get("status") in _ITEM_ACTIVE:
+                it["status"] = "pending"
+                it["job_id"] = None
+                changed = True
+        if pl.get("status") == "running":
+            pl["status"] = "interrupted"
+            changed = True
+        pl.pop("cancel", None)
+        PLAYLISTS[pl["id"]] = pl
+        if changed:
+            _pl_save(pl)
+
+
+_pl_load_all()
+
+
+def _pl_get(pid: str) -> dict:
+    _check_id(pid)
+    pl = PLAYLISTS.get(pid)
+    if not pl:
+        raise HTTPException(404, "Playlist não encontrada")
+    return pl
+
+
+def _pl_counts(pl: dict) -> dict:
+    c = {"total": 0, "done": 0, "error": 0, "pending": 0, "active": 0, "skipped": 0}
+    for it in pl["items"]:
+        c["total"] += 1
+        st = it.get("status")
+        if st == "done":
+            c["done"] += 1
+        elif st == "error":
+            c["error"] += 1
+        elif st == "skipped":
+            c["skipped"] += 1
+        elif st in _ITEM_ACTIVE:
+            c["active"] += 1
+        else:
+            c["pending"] += 1
+    return c
+
+
+def _pl_view(pl: dict) -> dict:
+    """Estado da playlist para o front, com o progresso ao vivo do vídeo atual."""
+    out = {k: v for k, v in pl.items() if k != "items"}
+    items = []
+    for it in pl["items"]:
+        row = dict(it)
+        job = JOBS.get(it.get("job_id") or "")
+        if job and it.get("status") in _ITEM_ACTIVE:
+            row["status"] = job["status"] if job["status"] in _ITEM_ACTIVE else it["status"]
+            row["progress"] = job.get("progress") or 0.0
+            row["eta"] = job.get("eta")
+            row["stage"] = job["logs"][-1] if job["logs"] else ""
+        items.append(row)
+    out["items"] = items
+    out["counts"] = _pl_counts(pl)
+    return out
+
+
+def _run_playlist(pid: str):
+    """Worker: um vídeo de cada vez, na ordem. Um erro não para os outros."""
+    pl = PLAYLISTS.get(pid)
+    if not pl:
+        return
+    first = True
+    for it in pl["items"]:
+        if PLAYLISTS.get(pid) is not pl:  # apagada no meio
+            return
+        if pl.get("cancel"):
+            break
+        if it["status"] != "pending":
+            continue
+        if not first and PLAYLIST_PAUSE > 0:
+            time.sleep(PLAYLIST_PAUSE)  # respiro entre downloads (evita bloqueio do YouTube)
+            if pl.get("cancel") or PLAYLISTS.get(pid) is not pl:
+                break
+        first = False
+        job_id = uuid.uuid4().hex
+        job = _new_job(job_id, "", it["title"], 0, status="fetching")
+        job.update(model=pl["model"], language=pl["language"], task=pl["task"],
+                   source_url=it["url"], playlist_id=pid,
+                   playlist_index=it["index"])
+        JOBS[job_id] = job
+        it.update(job_id=job_id, status="fetching", error=None)
+        _pl_save(pl)
+        try:
+            _run_url_job(job_id, it["url"], pl["model"], pl["language"], pl["task"])
+        except Exception as exc:  # garantia extra; _run_url_job já trata erros
+            job["status"] = "error"
+            job["error"] = str(exc)
+        if job["status"] == "done":
+            it["status"] = "done"
+            it["chars"] = len(job.get("text") or "")
+            it["elapsed"] = job.get("elapsed")
+            if job.get("duration"):
+                it["duration"] = job["duration"]
+            JOBS.pop(job_id, None)  # libera a memória (o resultado já está em disco)
+        else:
+            it["status"] = "error"
+            it["error"] = (job.get("error") or "falha")[:400]
+        _pl_save(pl)
+    if PLAYLISTS.get(pid) is not pl:
+        return
+    cancelled = bool(pl.get("cancel"))
+    for it in pl["items"]:
+        if cancelled and it["status"] == "pending":
+            it["status"] = "skipped"
+    pl["status"] = "cancelled" if cancelled else "done"
+    pl.pop("cancel", None)
+    pl["finished"] = time.time()
+    _pl_save(pl)
+
+
+def _pl_start(pl: dict):
+    pl["status"] = "running"
+    pl.pop("cancel", None)
+    _pl_save(pl)
+    threading.Thread(target=_run_playlist, args=(pl["id"],), daemon=True).start()
+
+
+@app.post("/api/playlist/probe")
+def playlist_probe(data: dict, _: bool = Depends(require_auth)):
+    """Lê a lista de vídeos (sem baixar). Roda no threadpool do FastAPI."""
+    url = str(data.get("url") or "").strip()
+    try:
+        info = transcriber.probe_playlist(url)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+    m = re.search(r"[?&]v=([\w-]{6,})", url)
+    info["video_id"] = m.group(1) if m else None
+    return info
+
+
+@app.post("/api/playlist/submit")
+async def playlist_submit(request: Request, _: bool = Depends(require_auth)):
+    data = await request.json()
+    entries = data.get("items") or []
+    if not isinstance(entries, list) or not entries:
+        raise HTTPException(400, "Selecione ao menos um vídeo.")
+    model = str(data.get("model") or "")
+    model_id = model if model in transcriber.MODELS_BY_ID else transcriber.DEFAULT_MODEL
+    items = []
+    for e in entries[:500]:
+        if not isinstance(e, dict):
+            continue
+        url = str(e.get("url") or "").strip()
+        if not re.match(r"^https?://", url, re.I):
+            continue
+        dur = e.get("duration")
+        items.append({
+            "index": len(items) + 1, "video_id": str(e.get("id") or "")[:64],
+            "title": str(e.get("title") or "vídeo").strip()[:160] or "vídeo",
+            "url": url, "duration": dur if isinstance(dur, (int, float)) else None,
+            "status": "pending", "job_id": None, "error": None,
+        })
+    if not items:
+        raise HTTPException(400, "Nenhum link válido na seleção.")
+    pid = uuid.uuid4().hex
+    pl = {
+        "id": pid, "title": str(data.get("title") or "Playlist").strip()[:160] or "Playlist",
+        "url": str(data.get("url") or "")[:500], "created": time.time(),
+        "model": model_id, "language": str(data.get("language") or "auto"),
+        "task": str(data.get("task") or "transcribe"), "status": "running",
+        "items": items,
+    }
+    PLAYLISTS[pid] = pl
+    _pl_start(pl)
+    return {"playlist_id": pid, "count": len(items)}
+
+
+@app.get("/api/playlists")
+def playlists_list(_: bool = Depends(require_auth)):
+    out = [_pl_view(pl) for pl in list(PLAYLISTS.values())]
+    out.sort(key=lambda p: p.get("created", 0), reverse=True)
+    return {"items": out}
+
+
+@app.get("/api/playlist/active")
+def playlists_active(_: bool = Depends(require_auth)):
+    ids = [pid for pid, pl in list(PLAYLISTS.items()) if pl.get("status") == "running"]
+    return {"ids": ids}
+
+
+@app.get("/api/playlist/{pid}")
+def playlist_get(pid: str, _: bool = Depends(require_auth)):
+    return _pl_view(_pl_get(pid))
+
+
+@app.post("/api/playlist/{pid}/cancel")
+def playlist_cancel(pid: str, _: bool = Depends(require_auth)):
+    """Para depois do vídeo atual (o que está no meio termina normalmente)."""
+    pl = _pl_get(pid)
+    if pl.get("status") == "running":
+        pl["cancel"] = True
+        _pl_save(pl)
+    elif pl.get("status") == "interrupted":
+        for it in pl["items"]:
+            if it["status"] == "pending":
+                it["status"] = "skipped"
+        pl["status"] = "cancelled"
+        _pl_save(pl)
+    return {"ok": True}
+
+
+@app.post("/api/playlist/{pid}/resume")
+def playlist_resume(pid: str, _: bool = Depends(require_auth)):
+    """Retoma os vídeos que faltam e tenta de novo os que falharam."""
+    pl = _pl_get(pid)
+    if pl.get("status") == "running":
+        pl.pop("cancel", None)  # desiste do "parar" pedido antes
+        _pl_save(pl)
+        return {"ok": True, "status": "running"}
+    n = 0
+    for it in pl["items"]:
+        if it["status"] in ("pending", "skipped", "error"):
+            it.update(status="pending", error=None, job_id=None)
+            n += 1
+    if not n:
+        return {"ok": True, "status": pl.get("status"), "requeued": 0}
+    _pl_start(pl)
+    return {"ok": True, "status": "running", "requeued": n}
+
+
+@app.delete("/api/playlist/{pid}")
+def playlist_delete(pid: str, _: bool = Depends(require_auth)):
+    """Apaga a playlist e todas as transcrições dela."""
+    pl = _pl_get(pid)
+    pl["cancel"] = True
+    with _pl_lock:
+        PLAYLISTS.pop(pid, None)
+        try:
+            os.remove(_pl_path(pid))
+        except OSError:
+            pass
+    for it in pl["items"]:
+        jid = it.get("job_id")
+        if not (jid and _ID_RE.match(jid)):
+            continue
+        job = JOBS.get(jid)
+        if job and job["status"] in _ITEM_ACTIVE:
+            continue  # o vídeo em andamento termina e fica avulso na biblioteca
+        history_delete(jid)
+    return {"ok": True}
+
+
+def _safe_fn(name: str, maxlen: int = 90) -> str:
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", name or "")
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return (name[:maxlen].rstrip(" .")) or "transcricao"
+
+
+def _pl_done_items(pl: dict) -> list[dict]:
+    """Itens concluídos cujo resultado ainda existe em disco."""
+    out = []
+    for it in pl["items"]:
+        jid = it.get("job_id")
+        if it.get("status") == "done" and jid and _ID_RE.match(jid) \
+                and os.path.isfile(os.path.join(RESULT_DIR, f"{jid}.txt")):
+            out.append(it)
+    return out
+
+
+def _disp(name: str, ext: str) -> str:
+    ascii_base = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "playlist"
+    return (f"attachment; filename=\"{ascii_base}.{ext}\"; "
+            f"filename*=UTF-8''{quote(name + '.' + ext)}")
+
+
+@app.get("/api/playlist/{pid}/download.zip")
+def playlist_zip(pid: str, fmt: str = "both", _: bool = Depends(require_auth)):
+    """Um .zip com um arquivo por vídeo (txt, srt ou os dois), numerados na ordem."""
+    pl = _pl_get(pid)
+    items = _pl_done_items(pl)
+    if not items:
+        raise HTTPException(404, "Nenhuma transcrição concluída nesta playlist ainda.")
+    exts = {"txt": ("txt",), "srt": ("srt",)}.get(fmt, ("txt", "srt"))
+    width = max(2, len(str(len(pl["items"]))))
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for it in items:
+            base = f"{str(it['index']).zfill(width)} - {_safe_fn(it['title'])}"
+            for ext in exts:
+                p = os.path.join(RESULT_DIR, f"{it['job_id']}.{ext}")
+                if not os.path.isfile(p):
+                    continue
+                with open(p, encoding="utf-8") as fh:
+                    body = fh.read()
+                if ext == "txt":
+                    body = transcriber.to_lines(body)
+                zf.writestr(f"{base}.{ext}", body)
+    buf.seek(0)
+    name = _safe_fn(pl["title"])
+    return StreamingResponse(buf, media_type="application/zip",
+                             headers={"Content-Disposition": _disp(name, "zip")})
+
+
+@app.get("/api/playlist/{pid}/all.txt")
+def playlist_all_txt(pid: str, _: bool = Depends(require_auth)):
+    """Um único .txt com todas as transcrições, separadas pelo título de cada vídeo."""
+    pl = _pl_get(pid)
+    items = _pl_done_items(pl)
+    if not items:
+        raise HTTPException(404, "Nenhuma transcrição concluída nesta playlist ainda.")
+    title = pl["title"]
+    parts = [f"{title}\n{'=' * min(80, max(10, len(title)))}\n"]
+    if pl.get("url"):
+        parts.append(f"{pl['url']}\n")
+    parts.append(f"{len(items)} de {len(pl['items'])} vídeos transcritos\n")
+    for it in items:
+        with open(os.path.join(RESULT_DIR, f"{it['job_id']}.txt"), encoding="utf-8") as fh:
+            body = transcriber.to_lines(fh.read())
+        head = f"{it['index']}. {it['title']}"
+        parts.append(f"\n\n{head}\n{'-' * min(80, len(head))}\n{it['url']}\n\n{body.strip()}\n")
+    return PlainTextResponse("".join(parts),
+                             headers={"Content-Disposition": _disp(_safe_fn(title), "txt")})
 
 
 # --------------------------------------------------------------------------
