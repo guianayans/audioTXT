@@ -405,6 +405,38 @@ def _is_cuda_error(exc) -> bool:
     ))
 
 
+# Se a GPU falhar (ex.: sem VRAM livre enquanto o container antigo ainda está
+# de pé num deploy), espera e tenta de novo antes de cair para a CPU; e, se cair,
+# volta para a GPU na próxima transcrição em vez de ficar preso na CPU.
+GPU_OOM_RETRIES = int(os.environ.get("AUDIOTXT_GPU_OOM_RETRIES", "4"))
+GPU_OOM_WAIT = float(os.environ.get("AUDIOTXT_GPU_OOM_WAIT", "15"))
+GPU_RETRY_AFTER = 60.0
+_gpu_failed_at = 0.0
+
+
+def _try_gpu(repo: str, model_id: str, log, retries: int) -> "LoadedModel | None":
+    global _gpu_failed_at
+    import gc
+    for attempt in range(1, retries + 1):
+        try:
+            log(f"Carregando {model_id} em cuda (float16)…")
+            model = WhisperModel(repo, device="cuda", compute_type="float16")
+            log("Modelo pronto em cuda.")
+            return LoadedModel(model_id, "cuda", "float16", model)
+        except Exception as exc:  # pragma: no cover
+            gc.collect()
+            oom = "out of memory" in str(exc).lower()
+            if oom and attempt < retries:
+                log(f"GPU sem memória livre — tentando de novo em {int(GPU_OOM_WAIT)} s "
+                    f"({attempt}/{retries - 1})…")
+                time.sleep(GPU_OOM_WAIT)
+                continue
+            log(f"Falha em cuda: {exc}")
+            _gpu_failed_at = time.time()
+            return None
+    return None
+
+
 def load_model(model_id: str, log=lambda *_: None,
                prefer_cpu: bool = False) -> LoadedModel:
     """Carrega o modelo, reaproveitando se já estiver ativo.
@@ -412,15 +444,27 @@ def load_model(model_id: str, log=lambda *_: None,
     Tenta GPU (float16) e cai para CPU (int8) se algo falhar. Com
     prefer_cpu=True pula a GPU de vez (usado na recuperação após erro de GPU).
     """
-    global _loaded
+    global _loaded, _gpu_failed_at
     with _load_lock:
         touch()
-        if _loaded and _loaded.model_id == model_id and not (
-            prefer_cpu and _loaded.device == "cuda"
-        ):
-            return _loaded
-
+        want_gpu = (not prefer_cpu) and metrics.gpu_available() and os.environ.get(
+            "AUDIOTXT_DEVICE", "auto"
+        ) != "cpu"
         repo = MODELS_BY_ID[model_id]["repo"]
+
+        if _loaded and _loaded.model_id == model_id:
+            if prefer_cpu and _loaded.device == "cuda":
+                pass  # recarrega na CPU (recuperação após erro de GPU)
+            elif _loaded.device == "cpu" and want_gpu and \
+                    time.time() - _gpu_failed_at > GPU_RETRY_AFTER:
+                # caiu para a CPU antes (ex.: GPU sem memória num deploy):
+                # tenta voltar para a GPU; se não der, segue com o da CPU.
+                gpu = _try_gpu(repo, model_id, log, retries=1)
+                if gpu:
+                    _loaded = gpu
+                return _loaded
+            else:
+                return _loaded
 
         # libera o modelo anterior antes de carregar outro
         if _loaded is not None:
@@ -429,33 +473,21 @@ def load_model(model_id: str, log=lambda *_: None,
             import gc
             gc.collect()
 
-        want_gpu = (not prefer_cpu) and metrics.gpu_available() and os.environ.get(
-            "AUDIOTXT_DEVICE", "auto"
-        ) != "cpu"
-
-        attempts = []
         if want_gpu:
-            attempts.append(("cuda", "float16"))
-        attempts.append(("cpu", "int8"))
-
-        last_err = None
-        for device, compute_type in attempts:
-            try:
-                log(f"Carregando {model_id} em {device} ({compute_type})…")
-                # Sem download_root: o faster-whisper usa o cache do HF
-                # (HF_HOME/hub), o mesmo de snapshot_download e _cache_dir_for.
-                model = WhisperModel(
-                    repo,
-                    device=device,
-                    compute_type=compute_type,
-                )
-                _loaded = LoadedModel(model_id, device, compute_type, model)
-                log(f"Modelo pronto em {device}.")
+            gpu = _try_gpu(repo, model_id, log, retries=GPU_OOM_RETRIES)
+            if gpu:
+                _loaded = gpu
                 return _loaded
-            except Exception as exc:  # pragma: no cover
-                last_err = exc
-                log(f"Falha em {device}: {exc}")
-                continue
+
+        try:
+            log(f"Carregando {model_id} em cpu (int8)…")
+            model = WhisperModel(repo, device="cpu", compute_type="int8")
+            _loaded = LoadedModel(model_id, "cpu", "int8", model)
+            log("Modelo pronto em cpu." + (" ⚠ GPU indisponível — vai ser bem mais lento."
+                                            if want_gpu else ""))
+            return _loaded
+        except Exception as exc:  # pragma: no cover
+            last_err = exc
         raise RuntimeError(f"Não foi possível carregar o modelo: {last_err}")
 
 

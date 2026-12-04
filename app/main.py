@@ -982,6 +982,7 @@ def _pl_view(pl: dict) -> dict:
             row["progress"] = job.get("progress") or 0.0
             row["eta"] = job.get("eta")
             row["stage"] = job["logs"][-1] if job["logs"] else ""
+            row["device"] = job.get("device")
         items.append(row)
     out["items"] = items
     out["counts"] = _pl_counts(pl)

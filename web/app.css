@@ -484,3 +484,4 @@ canvas { display: block; width: 100%; }
 .pl-group-ico { color: var(--accent2); text-align: center; }
 .pl-group-name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pl-pick-row.in-group { padding-left: 24px; }
+.pl-cpu { color: var(--warn); flex-shrink: 0; white-space: nowrap; }

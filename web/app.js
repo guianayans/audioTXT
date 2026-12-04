@@ -568,7 +568,7 @@ function renderPlCard(card, pl){
     </div></div>
     <div class="progress-track pl-progress"><div class="progress-bar" style="width:${(frac*100).toFixed(1)}%"></div></div>
     ${cur?`<div class="pl-current"><span class="pl-st running">●</span><span class="pl-cur-name">${cur.index}. ${esc(cur.title)}</span>
-      <span class="muted tiny">${esc(cur.stage||IT_LABEL[cur.status]||"")}${cur.status==="running"?` · ${Math.round((cur.progress||0)*100)}%`:""}</span></div>`
+      ${plCurStage(cur)}</div>`
       :(stopping?'<div class="pl-current muted tiny">Parando após o vídeo atual…</div>':"")}
     ${stopping&&cur?'<div class="muted tiny pl-stopping">Vai parar ao terminar este vídeo.</div>':""}
     <button class="pl-toggle muted tiny" type="button">${open?"▾ Esconder vídeos":"▸ Ver todos os vídeos"}</button>
@@ -594,6 +594,14 @@ function plGroupHead(g, gi, its){
   const done=its.filter((x)=>x.status==="done").length;
   return `<div class="pl-group-sep"><span class="pl-group-ico">${g.kind==="playlist"?"▤":"🔗"}</span>
     <span class="pl-group-name">${gi+1}. ${esc(g.title)}</span><span class="muted tiny">${done}/${its.length}</span></div>`;
+}
+function plCurStage(cur){
+  const pct=` · ${Math.round((cur.progress||0)*100)}%`;
+  if(cur.status==="running" && cur.device==="cpu")
+    return `<span class="tiny pl-cpu" title="A GPU não estava disponível; na CPU é bem mais lento. O próximo vídeo tenta a GPU de novo.">⚠ Transcrevendo na CPU (lento)${pct}</span>`;
+  if(cur.status==="running" && cur.device)
+    return `<span class="muted tiny">Transcrevendo na GPU${pct}</span>`;
+  return `<span class="muted tiny">${esc(cur.stage||IT_LABEL[cur.status]||"")}</span>`;
 }
 function plItemRow(it){
   const links = it.status==="done" && it.job_id ? `<a class="m-btn" href="/api/result/${it.job_id}.txt" download>.txt</a>
