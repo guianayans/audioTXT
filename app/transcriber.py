@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 from faster_whisper import WhisperModel
 
-from . import metrics
+from . import gpu_lease, metrics
 
 FFMPEG = os.environ.get("AUDIOTXT_FFMPEG", "ffmpeg")
 YTDLP = os.environ.get("AUDIOTXT_YTDLP", "yt-dlp")
@@ -363,9 +363,12 @@ def unload_model() -> bool:
     with _load_lock:
         if _loaded is None:
             return False
+        was_gpu = _loaded.device == "cuda"
         _loaded = None
         import gc
         gc.collect()
+        if was_gpu:
+            gpu_lease.release("whisper")
         return True
 
 
@@ -417,6 +420,11 @@ _gpu_failed_at = 0.0
 def _try_gpu(repo: str, model_id: str, log, retries: int) -> "LoadedModel | None":
     global _gpu_failed_at
     import gc
+    # reserva a placa no SYNAPSE (ele descarrega o modelo dele e segura a fila)
+    if not gpu_lease.acquire("whisper", log):
+        _gpu_failed_at = time.time()
+        gpu_lease.release("whisper")
+        return None
     for attempt in range(1, retries + 1):
         try:
             log(f"Carregando {model_id} em cuda (float16)…")
@@ -433,7 +441,9 @@ def _try_gpu(repo: str, model_id: str, log, retries: int) -> "LoadedModel | None
                 continue
             log(f"Falha em cuda: {exc}")
             _gpu_failed_at = time.time()
+            gpu_lease.release("whisper")
             return None
+    gpu_lease.release("whisper")
     return None
 
 
@@ -469,9 +479,12 @@ def load_model(model_id: str, log=lambda *_: None,
         # libera o modelo anterior antes de carregar outro
         if _loaded is not None:
             log(f"Descarregando modelo anterior ({_loaded.model_id})…")
+            was_gpu = _loaded.device == "cuda"
             _loaded = None
             import gc
             gc.collect()
+            if was_gpu and not want_gpu:
+                gpu_lease.release("whisper")
 
         if want_gpu:
             gpu = _try_gpu(repo, model_id, log, retries=GPU_OOM_RETRIES)

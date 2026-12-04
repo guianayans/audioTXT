@@ -189,10 +189,14 @@ def unload_model() -> bool:
     with _load_lock:
         if _loaded is None:
             return False
+        was_gpu = _loaded_device == "GPU"
         _loaded = None
         _loaded_device = None
         import gc
         gc.collect()
+        if was_gpu:
+            from . import gpu_lease
+            gpu_lease.release("summary")
         return True
 
 
@@ -248,9 +252,14 @@ def _ensure_loaded(model_id: str, log=lambda *_: None, prefer_cpu: bool = False)
         except Exception:
             pass
         if _loaded is not None:
+            was_gpu = _loaded_device == "GPU"
             _loaded = None
+            _loaded_device = None
             import gc
             gc.collect()
+            if was_gpu:
+                from . import gpu_lease
+                gpu_lease.release("summary")
 
         from llama_cpp import Llama
         path = _model_path(model_id, local_only=True)
@@ -260,6 +269,10 @@ def _ensure_loaded(model_id: str, log=lambda *_: None, prefer_cpu: bool = False)
         # A GPU é compartilhada com outros apps do servidor; se não couber a
         # essa altura, roda na CPU (mais lento, mas sempre conclui).
         force_cpu = prefer_cpu or os.environ.get("AUDIOTXT_DEVICE", "auto") == "cpu"
+        # reserva a placa no SYNAPSE antes de medir a VRAM livre
+        from . import gpu_lease
+        if not force_cpu and not gpu_lease.acquire("summary", log):
+            force_cpu = True
         free = None if force_cpu else _free_vram_mb()
         need = size_mb * 1.15 + 700  # pesos + buffers/contexto, com folga
         attempts = []
@@ -282,12 +295,15 @@ def _ensure_loaded(model_id: str, log=lambda *_: None, prefer_cpu: bool = False)
                             verbose=False)
                 _loaded = (model_id, llm)
                 _loaded_device = dev
+                if dev == "CPU":
+                    gpu_lease.release("summary")  # não usa a GPU: devolve
                 log("Modelo pronto.")
                 return llm
             except Exception as exc:
                 last_err = exc
                 log(f"Falha ao carregar em {dev}: {str(exc)[:120]}")
                 continue
+        gpu_lease.release("summary")
         raise RuntimeError(f"Não foi possível carregar o modelo de resumo: {last_err}")
 
 
